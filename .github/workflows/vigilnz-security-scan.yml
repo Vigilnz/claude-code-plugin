@@ -1,0 +1,146 @@
+# Vigilnz Security Scan
+#
+# Purpose: Scan-only workflow; runs the Vigilnz security scan (sast, secret) on pull requests and manual dispatch.
+# Author: Gokul Prabakaran
+# Date: 2026-12-09
+
+name: Vigilnz Security Scan
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # GATE STATUS: SOFT (observe-only)
+  # Runs the in-house Vigilnz scan action against this repo (production platform).
+  # Scan types: sast, secret - only types this repo has files for.
+  # waitForCompletion blocks until the platform finishes so severity
+  # counts are available for the summary; failOnSeverity stays unset
+  # so findings are observed, not enforced.
+  # Runs in parallel with the other jobs and does not gate them.
+  # TODO: Remove continue-on-error and set failOnSeverity when ready to enforce.
+  vigilnz-scan:
+    name: Vigilnz Security Scan (SAST, SECRET)
+    runs-on: arc-runner-set
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set short SHA
+        id: short-sha
+        run: echo "value=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+
+      - name: Run Vigilnz Scan
+        id: vigilnz
+        uses: vigilnz/vigilnz-scan-action@v1
+        with:
+          vigilnzApiKey: ${{ secrets.VIGILNZ_API_KEY_DEV }}
+          scanTypes: "sast,secret"
+          projectName: "Claude_Code_Plugin"
+          waitForCompletion: true
+          failOnScanError: false
+
+      # The action exposes results only as step outputs, so persist them
+      # to a file for the artifact upload.
+      - name: Write Vigilnz results file
+        if: always()
+        env:
+          RESULTS_JSON: ${{ steps.vigilnz.outputs.resultsJson }}
+          CRITICAL: ${{ steps.vigilnz.outputs.criticalCount }}
+          HIGH: ${{ steps.vigilnz.outputs.highCount }}
+          MEDIUM: ${{ steps.vigilnz.outputs.mediumCount }}
+          LOW: ${{ steps.vigilnz.outputs.lowCount }}
+          TOTAL: ${{ steps.vigilnz.outputs.totalFindings }}
+          SCAN_STATUS: ${{ steps.vigilnz.outputs.scanStatus }}
+          SCAN_TARGET_IDS: ${{ steps.vigilnz.outputs.scanTargetIds }}
+          REPO_URL: ${{ steps.vigilnz.outputs.repoUrl }}
+        run: |
+          python3 << 'EOF'
+          import json, os
+
+          def num(name):
+              try:
+                  return int(os.environ.get(name) or 0)
+              except ValueError:
+                  return 0
+
+          try:
+              outcomes = json.loads(os.environ.get("RESULTS_JSON") or "[]")
+          except json.JSONDecodeError:
+              outcomes = []
+
+          report = {
+              "scanStatus": os.environ.get("SCAN_STATUS", ""),
+              "repoUrl": os.environ.get("REPO_URL", ""),
+              "scanTargetIds": [s for s in (os.environ.get("SCAN_TARGET_IDS") or "").split(",") if s],
+              "critical": num("CRITICAL"),
+              "high": num("HIGH"),
+              "medium": num("MEDIUM"),
+              "low": num("LOW"),
+              "totalFindings": num("TOTAL"),
+              "outcomes": outcomes,
+          }
+
+          with open("vigilnz-results.json", "w") as f:
+              json.dump(report, f, indent=2)
+          EOF
+
+      - name: Upload Vigilnz results
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        if: always()
+        # A transient artifact-storage failure (e.g. quota hit) shouldn't
+        # fail this job — the scan/build result itself is what matters.
+        continue-on-error: true
+        with:
+          name: vigilnz-claude-code-plugin-${{ steps.short-sha.outputs.value }}
+          path: vigilnz-results.json
+          retention-days: 30
+
+      - name: Vigilnz scan summary
+        if: always()
+        run: |
+          python3 << 'EOF'
+          import json, os
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if not summary:
+              import sys; sys.exit(0)
+
+          try:
+              with open("vigilnz-results.json") as f:
+                  data = json.load(f)
+          except Exception:
+              data = {}
+
+          outcomes = data.get("outcomes") or []
+          status = data.get("scanStatus") or "unknown"
+
+          with open(summary, "a") as out:
+              out.write("## Vigilnz Security Scan\n\n")
+              out.write(f"**Status:** `{status}`  |  **Scan types:** `sast, secret`  |  **Scope:** `whole repository`\n\n")
+              out.write("| Critical | High | Medium | Low | Total |\n")
+              out.write("|----------|------|--------|-----|-------|\n")
+              out.write(
+                  f"| {data.get('critical', 0)} | {data.get('high', 0)}"
+                  f" | {data.get('medium', 0)} | {data.get('low', 0)}"
+                  f" | {data.get('totalFindings', 0)} |\n\n"
+              )
+              if outcomes:
+                  out.write("### Per-scan Breakdown\n\n")
+                  out.write("| Scan | Status | Critical | High | Medium | Low | Total |\n")
+                  out.write("|------|--------|----------|------|--------|-----|-------|\n")
+                  for o in outcomes:
+                      s = o.get("summary") or {}
+                      out.write(
+                          f"| `{o.get('scanType', '')}` | {o.get('status', '')}"
+                          f" | {s.get('critical', 0)} | {s.get('high', 0)}"
+                          f" | {s.get('medium', 0)} | {s.get('low', 0)}"
+                          f" | {s.get('totalFindings', 0)} |\n"
+                      )
+                  out.write("\n")
+              elif data.get("totalFindings", 0) == 0:
+                  out.write(":white_check_mark: No Vigilnz findings.\n\n")
+          EOF
