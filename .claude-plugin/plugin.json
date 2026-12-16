@@ -1,8 +1,10 @@
 {
   "name": "vigilnz-runtimeguard",
-  "version": "1.0.0",
-  "description": "Vigilnz RuntimeGuard security hooks for Claude Code — reports tool calls to your Vigilnz gateway and enforces its allow/deny decisions.",
-  "author": { "name": "Vigilnz" },
+  "version": "1.2.1",
+  "description": "Vigilnz RuntimeGuard security hooks for Claude Code — reports the whole session (prompts, replies, tool calls, subagents) to your Vigilnz gateway and enforces its allow/deny decisions.",
+  "author": {
+    "name": "Vigilnz"
+  },
   "userConfig": {
     "gateway_url": {
       "type": "string",
